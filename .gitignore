@@ -1,0 +1,42 @@
+# 构建产物
+build/
+build-*/
+cmake-build-*/
+*.o
+*.a
+*.so
+*.so.*
+*.dylib
+*.lib
+*.obj
+*.exe
+
+# CMake 生成物
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+compile_commands.json
+Testing/
+# 注意: 不忽略 Makefile —— 本项目用手写/生成的都可能有, 误伤风险大于收益
+
+# 运行产物
+*.yuv
+*.raw
+!openISP/raw/*.RAW
+
+# 编辑器与系统
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Python（若有脚本调用）
+__pycache__/
+*.pyc
+
+# 临时与备份
+*.bak
+*.orig
+*.rej
+tmp/

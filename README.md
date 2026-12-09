@@ -1,5 +1,11 @@
 # openISP C++ 移植
 
+> **本仓库为本地开发版**，用于性能实验与教学分析，不是上游官方实现。
+> 独立 Git 管理（`main` 分支），与 `../openISP`（Python 参考）配对使用。
+>
+> 两个编译开关：`ISP_ENABLE_NLM`（默认 OFF，停用非局部均值）、
+> `ISP_MULTITHREAD`（默认 ON，各层多线程）。详见下文。
+
 移植基于 openISP 提交 `231add9a9896d22885a8ad51f986f9a791a36a36` 的 `isp_pipeline.py` 和它调用的 `model/` 算法。输入是连续、未打包的 Bayer RAW16，CLI 从文件按小端读取，每像素一个 `uint16`。输出是 `uint8` 的 YUV444，字节顺序为 `Y,U,V`，每帧 `宽×高×3` 字节。Bayer 宽高须为偶数。原项目还有独立的 `hwmodel/`、固件和 RTL 路径，本目录实现 Python 图像流水线。[上游固定提交](https://github.com/cruxopen-labs/openISP/tree/231add9a9896d22885a8ad51f986f9a791a36a36) · [上游许可证](LICENSE.openISP)
 
 ## 目录和接口
@@ -54,6 +60,25 @@ build/x86/isp_cli process \
   --raw 04doc/00blog/00basic/00halide/_src/openISP/raw/test.RAW --width 1920 --height 1080 \
   --output 01_tmp/openisp-output.yuv
 ```
+
+## NLM 开关（ISP_ENABLE_NLM）
+
+默认 **OFF**：停用非局部均值去噪，CSC 的 Y 通道直通给 BNF。
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release                  # 默认 OFF
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DISP_ENABLE_NLM=ON  # 恢复 NLM
+```
+
+**为什么默认关闭**：NLM 每像素做 35 次 `exp` 与 35 个 3×3 patch 距离，
+实测占单帧 **81.9%**（1183 ms / 1445 ms）。停用后单帧降至 272 ms，
+指令数减少 75.4%，降噪改由下游 BNF（双边滤波）承担。
+
+**代价**：低光高噪场景的降噪能力会下降（NLM 用远距离相似块降噪的优势缺失）。
+切换本开关会改变输出图像，Python 参考侧（`../openISP` 的 `isp_pipeline.py`）
+必须同步修改，否则逐阶段比对必然不一致。
+
+原 NLM 实现完整保留在 `src/layer/yuv.cpp` 的 `#ifdef ISP_ENABLE_NLM` 内。
 
 ## 多线程（ISP_MULTITHREAD）
 

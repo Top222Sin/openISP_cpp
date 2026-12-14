@@ -1,12 +1,10 @@
-# openISP C++ 移植
+# openISP C++ 串行参考与七阶段优化实验
 
 这里是本地维护的 C++17 软件 ISP，基于 [openISP 上游提交 231add9](https://github.com/cruxopen-labs/openISP/tree/231add9a9896d22885a8ad51f986f9a791a36a36) 的 `isp_pipeline.py` 和 `model/`。本目录由独立 Git 仓库管理，和相邻的 [Python 参考实现](../openISP/README.md) 配套使用。[上游许可证](LICENSE.openISP)
 
-**目前可以把它用作通用 CPU 性能优化的基线。** 项目移植了从 Bayer RAW 到 YUV444 的软件流水线，加入了逐层多线程、工作区复用、C 接口、逐层结果导出和性能测试。构建产物包括静态库 `libopenisp.a` 和命令行工具 `isp_cli`。各阶段仍以整图为单位依次执行。上游的 `hwmodel/`、固件、RTL 和 FPGA 工程不在移植范围内。
+`dev_halide` 的默认构建逐层执行 Python 软件流水线。**七个开关默认全部关闭，NLM 始终执行。** 每帧重新创建工作区，每层生成整图，Gamma 表在执行 GC 时生成。不启用跨层融合、行缓冲、显式 SIMD、工作线程或 Halide。产物为 `libopenisp.a` 和 `isp_cli`，覆盖上游软件模型，范围不含 `hwmodel/`、固件、RTL 和 FPGA 工程。
 
-默认构建开启多线程，关闭非局部均值降噪（NLM）。**切换线程数用于比较执行效率，切换 NLM 会改变图像内容。** 相邻 Python 仓库的本地分支也已关闭 NLM，与上游原始提交有这一处算法差异。
-
-[流水线和接口](#流水线和接口) · [已经做了哪些优化](#已经做了哪些优化) · [平台与验证结果](#平台与验证结果) · [构建和运行](#构建和运行) · [后续优化方向](#后续优化方向)
+要跟代码调试，先编译下文的 `Debug -O0` 版本。要比较速度，先跑 `python3 -B tests/compare.py 1 12 --iterations 5`，两组都用 Release，只改变颜色融合开关。
 
 ## 流水线和接口
 
@@ -16,29 +14,29 @@
 - CSV 可选 `rggb`、`bggr`、`gbrg`、`grbg` 四种排列，坏点校正（DPC）支持 `gradient` 和 `mean` 模式。
 - 输出为交错的 8 位 YUV444，每个像素按 `Y、U、V` 排列，每帧 `宽 × 高 × 3` 字节。1920×1080 的输出应为 6,220,800 字节。
 
-[层表](src/pipeline.cpp) 顺序调用 15 个阶段。读代码时要区分调用顺序和数据依赖。下图沿着实际读取的缓冲区连线。
+默认构建按[层表](src/pipeline.cpp) 顺序调用 15 个阶段。读代码时要区分调用顺序和数据依赖。下图沿着实际读取的缓冲区连线。
 
 ```text
 RAW → DPC → BLC → AAF → AWB → CNF → CFA → CCM
                                           ├→ GC（Gamma，供逐层对照）
                                           └→ CSC
 
-CSC 的 Y  → NLM 或直通 → BNF → EE → BCC → Y
+CSC 的 Y  → NLM → BNF → EE → BCC → Y
 CSC 的 UV + EE 生成的边缘图 → FCS → HSC → U,V
 最终打包使用 BCC 的亮度和 HSC 的色度。
 ```
 
-[颜色处理代码](src/layer/color.cpp) 中，`gc` 和 `csc` 都读取 `ws[CCM]`。虽然先调用 `gc`，`csc` 并不读取 Gamma 输出。类似地，[FCS](src/layer/yuv.cpp) 需要同时读取 CSC 的色度和 EE 的边缘图。做跨阶段融合或回收缓冲区前，要找出每个结果的最后一个消费者。
+[颜色处理代码](src/layer/color.cpp) 的串行实现中，`gc` 和 `csc` 都读取 `ws[CCM]`。虽然先调用 `gc`，`csc` 并不读取 Gamma 输出。类似地，[FCS](src/layer/yuv.cpp) 需要同时读取 CSC 的色度和 EE 的边缘图。做跨阶段融合或回收缓冲区前，要找出每个结果的最后一个消费者。
 
 ### 代码入口
 
 | 位置 | 职责 |
 | --- | --- |
 | [include/openisp.h](include/openisp.h) | C ABI、状态码、句柄和逐层回调 |
-| [src/config.cpp](src/config.cpp) | 读取 CSV、检查尺寸和参数、预计算 Gamma 查找表 |
+| [src/config.cpp](src/config.cpp) | 读取 CSV、检查尺寸和参数 |
 | [src/mat.h](src/mat.h) · [src/layer.h](src/layer.h) | 连续图像存储、反射边界、各阶段的工作缓冲 |
 | [Bayer](src/layer/bayer.cpp) · [颜色](src/layer/color.cpp) · [YUV](src/layer/yuv.cpp) | 三组图像算法 |
-| [src/parallel.h](src/parallel.h) | 线程数、按行和按元素切分、小任务串行回退 |
+| [src/parallel.h](src/parallel.h) · [线程池](src/thread_pool.cpp) | 串行遍历，阶段 5 开启后分派工作给常驻线程 |
 | [src/pipeline.cpp](src/pipeline.cpp) | 初始化、逐阶段执行、回调、YUV 打包和资源释放 |
 | [tools/isp_cli.cpp](tools/isp_cli.cpp) | `process` 处理单帧并可导出各层结果，`benchmark` 预热并统计延迟 |
 
@@ -71,190 +69,139 @@ IspStatus run_frame(const char* config, int w, int h, const uint16_t* raw,
 
 移植时保留了参考实现中的若干特殊处理。BNF 的距离权重只从 CSV 读取前 3 行，FCS 的两个阈值都取自 `fcs_edge_min`。原 CSV 中的 `r_gain`、`gr_gain`、`gb_gain` 与脚本识别的 `awb_*` 键名不同，因而沿用默认增益。窄整数转换、截断和回绕也会影响最终像素，不能随意更换顺序。
 
-逐层对照使用 [03_accuracy.py](../tools/03_accuracy.py)。它在内存中修正 Python 参考的 GRBG 色噪滤波（CNF）二维索引和 NumPy 2 下边缘增强（EE）的整数运算，不改写 Python 源文件。下文的对齐结论限于这份参考实现、测试输入和配置。
+[Python 入口](../openISP/isp_pipeline.py) 用 `NLM(yuvimg_csc[:,:,0], 1, 4, nlm_h, nlm_clip)` 处理亮度。对照 [nlm.py](../openISP/model/nlm.py) 和 [yuv.cpp](src/layer/yuv.cpp) 时，先取反射扩展后的 3×3 中心块，再按原脚本的两层 `range(6)` 遍历候选块。距离是九个平方差分别乘 1/9 后的和，权重为 `exp(-距离 / h²)`。两端都保留 Python 对扩展坐标的排除条件，最后用最大权重追加一次中心值，再归一化、截断、裁剪，交给 BNF。直接改成对称的 7×7 搜索会改变结果。
 
-## 已经做了哪些优化
+HSC 也保留了 Python 先算色相旋转、再用原输入的饱和度结果覆盖两通道的行为。Python 参考另修复了 [CNF](../openISP/model/cnf.py) 中 GRBG 对二维数组使用三维下标的问题。逐层比较以各阶段的数值为准，C++ 的整型工作缓冲统一为 `int32_t`，最终 YUV 逐字节比较。
 
-### 1. NLM 开关与画质取舍
+## 七个独立的编译开关
 
-`ISP_ENABLE_NLM=ON` 时，[nlm](src/layer/yuv.cpp) 在搜索窗口内比较 `3×3` 邻域，计算指数权重后对亮度加权平均。默认 `OFF` 时，程序仍执行 `nlm` 这一层，将 CSC 的 Y 通道复制到 `ws[NLM]` 供双边滤波（BNF）使用。这样省掉了非局部搜索和加权运算，仍有一次亮度复制。
+在 [CMakeLists.txt](CMakeLists.txt) 用 `-D宏名=ON` 开启，`-D宏名=OFF` 关闭。开启时同名宏定义为 1，关闭时不定义。编号表示实验顺序，开启某一项不会自动开启前几项。
 
-[ISP 性能分析报告](../tools/ISP性能分析.md) 记录了 i7-10875H、1920×1080 下的两组历史实验。逐层分析时 NLM 占 1,183.6 ms，约为各层总耗时的 81.9%。关闭 NLM 后，BNF 成为该次逐层测试的最大热点，占 34.3%。
-
-| 历史实验及统计口径 | NLM 开启 | NLM 关闭 | 如何解读 |
-| --- | ---: | ---: | --- |
-| 逐层计时汇总，报告第 2、6.4 节 | 1,445 ms | 272 ms | 用于定位耗时集中的阶段 |
-| 单线程绑核基准，报告第 6.3 节 | 1,909 ms | 759 ms | 这组整帧墙钟时间下降约 60.2% |
-| 同一单线程基准的指令数 | 15.72 G | 3.88 G | 减少约 75.4% |
-| 同一单线程基准的 CPU 周期数 | 6.57 G | 1.50 G | 减少约 77.1% |
-
-逐层汇总和整帧基准的测量范围、运行条件不同，应在同一行内比较。以上数字比较的是 C++ 版本中开启和关闭 NLM 的差异，不能据此推算从 Python 移植到 C++ 的加速比。
-
-**画质影响尚未量化。** 低光、高噪场景可能更依赖非局部降噪。评估是否保留直通方案时，需要补充代表性场景下的画质对照。验证 C++ 与 Python 一致性时，两侧还要选择相同的 NLM 路径。
-
-### 2. 分层多线程
-
-`ISP_MULTITHREAD=ON` 时使用 C++17 标准库的 `std::thread`。代码直接读取环境变量 `OMP_NUM_THREADS`，没有引入 OpenMP 或 TBB。未设置正整数时采用 `hardware_concurrency()` 的提示值，取不到时退回单线程。编译时设为 `OFF` 后始终串行。
-
-| 阶段 | 切分方式 | 切分依据 |
+| 阶段 | CMake 选项与同名宏 | 改动与对照方法 |
 | --- | --- | --- |
-| DPC、AAF、AWB、CNF、CFA、NLM、BNF、EE、FCS | 按输出行 | 每个线程读取上游结果，写自己的行 |
-| BLC | 按行对 | 保持 `2×2` Bayer 单元完整 |
-| CCM、CSC | 按元素，切点对齐到 3 | 一个 RGB 像素的三个通道由同一线程处理 |
-| GC、HSC、BCC | 按元素 | 各元素可以独立更新 |
-| YUV 打包 | 按行 | 读取亮度、色度，写交错 YUV |
+| 1 | `ISP_STAGE1_BASELINE` | 在原有耗时统计上增加最终 YUV 指纹、进程峰值 RSS。像素计算不变。 |
+| 2 | `ISP_STAGE2_COLOR_FUSION` | 逐像素执行 CCM，按原规则量化后立即做 CSC。无回调时省去 CCM、GC 两张整图和无下游依赖的 GC 运算。开回调时保留两个结果和原回调顺序。 |
+| 3 | `ISP_STAGE3_BAYER_WINDOW` | 对 Bayer 坏点校正 DPC 做 128×32 分块。每块只保留 5 行，每行最多 132 个值，向下滑动一行只读一行新数据。边缘沿整幅 RAW 反射，块间不做镜像。 |
+| 4 | `ISP_STAGE4_NEON` | 仅 ARM64 的 YUV444 打包。每次处理 8 个像素，亮度截断、色度取低 8 位，尾列用标量。其他平台显式开启会在配置时报错。 |
+| 5 | `ISP_STAGE5_THREAD_POOL` | 每个句柄创建一个常驻线程池，调用线程也参与工作。各层完成后再进入下一层，BLC 按行对分，颜色矩阵按完整 RGB 像素分。 |
+| 6 | `ISP_STAGE6_HALIDE` | 用 [手写调度的 Halide AAF](tools/generate_aaf.cpp) 替换 C++ 抗混叠滤波，其他算子保持各自的选择。 |
+| 7 | `ISP_STAGE7_AUTOSCHEDULE` | 同一份 AAF 定义交给 Adams2019 或 Mullapudi2016。可单开，和 6 同开时使用自动调度，每帧只执行一次 AAF。 |
 
-`run_rows` 和 `run_elements` 在任务过小时直接串行执行。进入并行分支后，主线程处理第一块，当前调用创建其余线程，全部 `join` 后才进入下一阶段。当前没有常驻线程池，整帧中的多个阶段也没有并发流水执行。
+阶段 2 的中间图各有 `1920 × 1080 × 3 × 4` 字节。关掉逐层导出后，理论上能少保存约 47.46 MiB。阶段 3 仍要输出整张 DPC 图，替换的是带边界的输入副本。阶段 4 只负责最后一次打包，判断它是否值得保留要看 ARM 真机的端到端测量。
 
-原项目记录了 i7-10875H（8 核 16 线程）上处理 1920×1080 输入的一组历史结果。原记录没有标明这张表的 NLM 配置，不能与上一节拼成一组加速比。
+## 编译与单帧核对
 
-| 线程数 | 墙钟时间 wall | 用户态 CPU 时间 user | user / wall |
-| ---: | ---: | ---: | ---: |
-| 1 | 1.833 s | 1.449 s | 0.79 |
-| 2 | 1.552 s | 2.488 s | 1.60 |
-| 4 | 0.501 s | 1.580 s | 3.15 |
-| 8 | 0.634 s | 3.988 s | 6.29 |
-
-`user / wall` 可粗略反映同时使用了多少个逻辑 CPU。上表中 8 线程使用了更多 CPU 时间，墙钟耗时却高于 4 线程。选择部署配置时还要比较帧延迟和吞吐量。用 `lscpu -e=CPU,CORE,SOCKET` 查清物理核与逻辑核的对应关系，再按需用 `taskset` 绑核，控制温度与频率变化。
-
-### 3. 内存和计算
-
-| 已实现 | 工作方式与边界 |
-| --- | --- |
-| 连续存储和跨帧复用 | `Mat` 以 `std::vector<int32_t>` 连续存放数据。相同尺寸下，句柄内的 `Workspace` 可以在后续帧复用已有容量。每层仍有独立缓冲，部分滤波阶段还要另建边界扩展图 |
-| Gamma 查表 | 初始化时生成 256 项 LUT，处理像素时直接索引 |
-| 边界映射 | `pad_reflect` 在每次扩边时先生成列索引表，再逐行复制，减少重复的边界坐标计算 |
-| 省去无效的色相计算 | [Python HSC](../openISP/model/hsc.py) 先做色相旋转，随后用原输入计算饱和度并覆盖两路结果。C++ 只计算最终保留的饱和度结果 |
-
-从 Halide 的调度角度看，这条流水线整体接近整图物化（breadth-first）。例如 1920×1080 的一份三通道 `int32_t` 中间图就有 `1920×1080×3×4 = 24,883,200` 字节，约 23.7 MiB。跨帧复用减少了反复申请内存的需要，仍要在单帧内部写出、读回这些中间图。
-
-## 平台与验证结果
-
-下表针对当前 C++17 静态库和 `isp_cli`。测试使用 [config.csv](../openISP/config/config.csv) 与 [test.RAW](../openISP/raw/test.RAW)，除专门的 NLM 对照外，均使用默认的亮度直通路径。
-
-| 目标 | 构建与运行方式 | 已验证的范围 |
-| --- | --- | --- |
-| x86-64 Linux | GCC 16，Release，原生运行 | 1080p 整帧上，串行构建、多线程构建限制为 1 线程和 4 线程的 YUV 逐字节一致 |
-| ARM64 Linux | [AArch64 工具链](cmake/aarch64-linux-gnu.cmake) 交叉编译，QEMU 用户态运行 | 4 线程处理同一帧，结果与 x86-64 逐字节一致。未在 ARM 真机上测量性能 |
-| ARM64 Android | NDK r29，`arm64-v8a`，API 23，静态链接 C++ 运行库 | 交叉构建成功，得到 Android AArch64 可执行文件。未验证设备端运行、输出或性能 |
-| Windows、macOS、ARM32 | 暂无专用适配和验证记录 | 可移植性待验证 |
-| CUDA、OpenCL、FPGA | 当前 C++ 库未提供这些后端 | 上游硬件工程独立于本目录 |
-
-另外做了两项精度检查，回答的问题不同。
-
-- **移植是否对齐。** 在 x86-64 上裁剪原图左上角 `32×32`，使用 NumPy 2.2.6 及上文说明的兼容性修正。15 个阶段、额外的 `edge` 图和最终 `out` 共 17 项全部通过，最大绝对误差为 0。这里没有对整幅 1080p 图像跑 Python 对照。
-- **关闭 NLM 是否影响输出。** 在 x86-64 上保持 4 线程，分别构建开启和关闭 NLM 的版本。对同一帧，6,220,800 个输出字节中有 1,020,642 个不同。这个数按 Y、U、V 字节统计，不能直接解释成像素数或画质评分。
-
-## 构建和运行
-
-以下命令从包含 `04doc/` 的工作区根目录开始，在同一个 Bash 会话中执行。先运行第一节，后续各节复用其中的路径变量和参数。需要 CMake 3.16 或更高版本和支持 C++17 的编译器。构建目录、编译临时文件和输出统一放在本次新建的 `01_tmp/openisp-cpp-XXXXXX/` 中。
-
-### x86-64 Linux
+以下命令从含 `04doc/` 的工作区根目录开始，在同一 Bash 会话执行。需要 CMake 3.16+、支持 C++17 的编译器。请用独立构建目录，避免旧缓存中的 `ISP_ENABLE_NLM=OFF` 或 `ISP_MULTITHREAD=ON` 与新参考冲突。
 
 ```bash
 src="$PWD/04doc/00blog/00basic/00halide/_src/openISP_cpp"
 ref="$src/../openISP"
 mkdir -p "$PWD/01_tmp"
 work=$(mktemp -d "$PWD/01_tmp/openisp-cpp-XXXXXX")
-echo "Outputs: $work"
 export TMPDIR="$work"
 args=(--config "$ref/config/config.csv" --raw "$ref/raw/test.RAW"
       --width 1920 --height 1080)
 
-cmake -S "$src" -B "$work/x86" -DCMAKE_BUILD_TYPE=Release
-cmake --build "$work/x86" --parallel 4
-cli="$work/x86/isp_cli"
-OMP_NUM_THREADS=1 "$cli" process "${args[@]}" --output "$work/one.yuv"
-OMP_NUM_THREADS=4 "$cli" process "${args[@]}" --output "$work/four.yuv"
-cmp "$work/one.yuv" "$work/four.yuv"
-wc -c "$work/four.yuv"
+cmake -S "$src" -B "$work/ref" -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG="-O0 -g"
+cmake --build "$work/ref" --parallel 4
+"$work/ref/isp_cli" process "${args[@]}" --output "$work/ref.yuv"
+wc -c "$work/ref.yuv"
 ```
 
-`cmp` 成功时没有输出，`wc -c` 应报告 6,220,800 字节。需要逐层查看时，可给 `process` 增加 `--dump-dir "$work/stages"`。导出会写入多张整图，做性能比较时关闭它。
+`--parallel 4` 控制编译任务数，程序仍是单线程。`process` 可追加 `--dump-dir "$work/stages"` 导出各层。调试时按 `dpc.i32`、`blc.i32` 一路找到首个差异，`bcc.f64` 保存亮度浮点值，`out.u8` 保存最终输出。
+
+### 一次只改一个变量
 
 ```bash
-OMP_NUM_THREADS=4 "$cli" benchmark "${args[@]}" --warmup 2 --iterations 5
+export OMP_NUM_THREADS=4 HL_NUM_THREADS=4 ISP_TASKS_PER_THREAD=4
+for fusion in OFF ON; do
+  build="$work/fusion-$fusion"
+  cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release \
+    -DISP_STAGE1_BASELINE=ON -DISP_STAGE2_COLOR_FUSION="$fusion"
+  cmake --build "$build" --parallel 4
+  "$build/isp_cli" process "${args[@]}" --output "$build/frame.yuv"
+  cmp "$work/ref.yuv" "$build/frame.yuv"
+  "$build/isp_cli" benchmark "${args[@]}" --warmup 1 --iterations 5 > "$build/stats.json"
+done
+python3 -B "$src/tests/report.py" OFF="$work/fusion-OFF/stats.json" ON="$work/fusion-ON/stats.json"
 ```
 
-`benchmark` 先读取 RAW、初始化句柄，再预热和计时。单次计时覆盖 `isp_process`，包括输入复制、各阶段计算和最终打包，不含文件读取和初始化。输出 JSON 包含每帧耗时、中位数、P90、按中位数折算的 FPS 和每秒百万像素数。上面的 5 次迭代用于确认流程，正式比较时应增加样本并记录线程、频率和温度条件。
+`benchmark` 在计时前读 RAW、初始化句柄并预热，只计 `isp_process`，包含帧内工作区分配和释放。第一阶段在计时结束后对最后一帧计算 `yuv_fnv1a64`，通过 `getrusage` 读取 `peak_rss_kib`。峰值覆盖整个进程，包括预热、输入和输出，不能直接当成某层的内存占用。每组单独启动进程，避免继承前一组的峰值。
 
-### 串行基准与 NLM 对照
+## 自动逐层回归
 
-[CMakeLists.txt](CMakeLists.txt) 中 `ISP_MULTITHREAD` 默认开启，`ISP_ENABLE_NLM` 默认关闭，`ISP_FRAME_POINTERS` 默认开启以保留性能采样需要的帧指针。用单独的构建目录隔离选项，避免复用旧的 CMake 缓存。
+[compare.py](tests/compare.py) 直接调用相邻仓库的 `isp_pipeline.py`，依赖 Python 3、NumPy、SciPy、Matplotlib 和参考仓库里的 RAW、CSV。脚本用临时输入与配置运行 Python，不会覆盖原图。每次运行都会在工作区 `01_tmp/` 下创建独立目录，首行打印位置，包含编译日志、分层结果和可选的 `results.json`。
 
 ```bash
-cmake -S "$src" -B "$work/serial" -DCMAKE_BUILD_TYPE=Release -DISP_MULTITHREAD=OFF
-cmake --build "$work/serial" --parallel 4
-"$work/serial/isp_cli" process "${args[@]}" --output "$work/serial.yuv"
-cmp "$work/one.yuv" "$work/serial.yuv"
+# 0 表示全部关闭。其他数字直接列出要开启的阶段，例如 13 只开 1 和 3。
+python3 -B "$src/tests/compare.py" 0 1 12 13 15
+python3 -B "$src/tests/compare.py" 1 12 13 15 --iterations 5
 
-cmake -S "$src" -B "$work/nlm" -DCMAKE_BUILD_TYPE=Release -DISP_ENABLE_NLM=ON
-cmake --build "$work/nlm" --parallel 4
-OMP_NUM_THREADS=4 "$work/nlm/isp_cli" process "${args[@]}" --output "$work/nlm.yuv"
+# 手写 C++、手写 Halide、自动调度，分别比较
+python3 -B "$src/tests/compare.py" 1 16 17 --iterations 5
+python3 -B "$src/tests/compare.py" 17 --scheduler Mullapudi2016 --iterations 5
+
+# 组合实验，在相同线程数下只替换 AAF
+python3 -B "$src/tests/compare.py" 1235 12356 12357 --iterations 5
 ```
 
-`serial.yuv` 与 `one.yuv` 可以直接逐字节比较。`nlm.yuv` 应与 `four.yuv` 做算法和画质对照，可用 `cmp -l "$work/four.yuv" "$work/nlm.yuv" | wc -l` 统计不同的字节数。
+默认只跑精度，`--iterations 5` 追加一次预热和五次 1080p 计时。脚本为每组使用独立的 Release 构建。全关的 `0` 用于验证串行算法，需要禁止编译器优化时用前面的 `Debug -O0`。要比较指纹和峰值内存，每组都带上 `1`。
 
-### ARM64 Linux
+| 用例 | 宽 × 高 | DPC | 检查点 |
+| --- | --- | --- | --- |
+| RGGB | 130×34 | gradient | 跨越 128×32 的水平和垂直分块，NEON 剩余 2 个像素 |
+| BGGR | 22×18 | mean | 固定种子的随机 10 位 RAW 和均值坏点校正 |
+| GBRG | 2×2 | gradient | 反射宽度超过图像尺寸、自动调度的最小输出范围 |
+| GRBG | 20×16 | gradient | 从真实 RAW 非零位置裁剪，检查 CNF 的 Bayer 分支 |
 
-以下示例使用 `aarch64-linux-gnu-g++` 和 `qemu-aarch64`。`-L` 指向目标机运行库所在的目录，按本机交叉工具链布局调整。
+先开逐层回调，对照 15 层、EE 的 `edge` 和最终 `out`，共 17 项，数值容差为零。再关回调复跑一次，逐字节核对 YUV，覆盖阶段 2 跳过 GC 的路径。小图与 Python 对齐后，整帧测试检查 C++ 各版本是否产生相同输出。指纹适合快速筛查，定位误差仍要看分层结果。
+
+### 线程数、任务粒度和 Halide 调度
+
+- 阶段 5 从 `OMP_NUM_THREADS` 读取包含调用线程的总数。未设置时使用硬件并发度，脚本默认设为 4。`ISP_TASKS_PER_THREAD` 默认 4，最大 64。以 1080 行和 4 线程为例，目标为 16 份，每次领取 68 行，最后一次取余下的行。线程池在 `isp_init` 创建，随句柄释放。
+- 阶段 6、7 需要构建机上的 Halide。默认查找相邻的 `../halide/build-local`，也可以给脚本设置环境变量 `HALIDE_BUILD_DIR`，直接调用 CMake 时传 `-DHALIDE_BUILD_DIR="$HALIDE_BUILD_DIR"`。该目录需有 `include/Halide.h` 和 `src/libHalide.so`。阶段 7 还需对应调度插件，CMake 选项为 `-DISP_AUTOSCHEDULER=Adams2019` 或 `Mullapudi2016`。
+- [生成器](tools/generate_aaf.cpp) 在构建机上运行。AAF 的 5×5 核中心权重为 8，周围八个同色点权重为 1，和除以 16。边界按 SciPy 的 `reflect` 重复端点。手写调度按 128×32 分块，内层横向向量宽度为 8，外层纵向并行。自动调度以 1920×1080 和并行度 4 为估计值。[运行接口](src/layer/halide_aaf.cpp) 会查询自动调度的输出范围，小图需要扩展时仅扩展临时输出，保留真实输入边界。
+- [构建规则](cmake/halide_aaf.cmake) 生成目标平台的 AOT 对象并链接到静态库。可在构建目录的 `aaf-*/isp_aaf.schedule.txt` 查看调度，在 `isp_aaf.stmt` 查看实际循环、边界及并行划分。Halide 使用自己的 `HL_NUM_THREADS`，即使关闭阶段 5，Halide 的 AAF 也可能并行。比较单线程时把两种线程数都设为 1。
+
+## ARM64 与跨平台对照
+
+Linux 交叉验证需要 `aarch64-linux-gnu-g++`、`qemu-aarch64` 和 `/usr/aarch64-linux-gnu` 的运行库。下列命令只测正确性，QEMU 模拟耗时不能代表 ARM CPU 性能。
 
 ```bash
-cmake -S "$src" -B "$work/arm64" -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_TOOLCHAIN_FILE="$src/cmake/aarch64-linux-gnu.cmake"
-cmake --build "$work/arm64" --parallel 4
-OMP_NUM_THREADS=4 qemu-aarch64 -L /usr/aarch64-linux-gnu \
-  "$work/arm64/isp_cli" process "${args[@]}" --output "$work/arm64.yuv"
-cmp "$work/four.yuv" "$work/arm64.yuv"
+python3 -B "$src/tests/compare.py" --target arm64 0 14 123456 123457
 ```
 
-QEMU 适合核对功能与数据一致性。评估 NEON、缓存、线程调度和功耗时需要在目标 ARM 设备上运行。
+ARM64 Linux 真机可在同一工作区布局中直接用默认的 `native` 模式运行 `1 14 15 16 17 --iterations 5`。也可在构建机上给 CMake 传 `-DCMAKE_TOOLCHAIN_FILE="$src/cmake/aarch64-linux-gnu.cmake"`，得到 ARM64 Linux 的 `isp_cli`。
 
-### ARM64 Android
-
-先让 `ANDROID_NDK_HOME` 指向本机 NDK 根目录。此处只构建并识别目标文件。后续可通过 ADB 在真机运行，采集调用栈时可改用 `RelWithDebInfo` 并保留帧指针。
+Android ARM64 使用 NDK 交叉编译。将 `ANDROID_NDK_HOME` 指向 NDK 根目录，以下示例只开启统计与 NEON，比较时另建目录关掉 NEON。
 
 ```bash
 cmake -S "$src" -B "$work/android" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-23 -DANDROID_STL=c++_static
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-23 -DANDROID_STL=c++_static \
+  -DISP_STAGE1_BASELINE=ON -DISP_STAGE4_NEON=ON
 cmake --build "$work/android" --parallel 4
-file "$work/android/isp_cli"
 ```
 
-### 与 Python 逐层对照
-
-在小端 x86-64 Linux 上使用 Python 3、NumPy 2.x 和 SciPy。脚本开始时会清理自己的输出目录，以下写法把工具的临时根目录限定在本次 `$work` 内，避免覆盖其他实验。
+在目标设备上使用相同的 RAW 和 CSV，执行 `isp_cli benchmark --config config.csv --raw test.RAW --width 1920 --height 1080 --warmup 1 --iterations 5`，保存标准输出。将设备 JSON 和本机结果放在同一工作目录后执行下面的命令，文件名可替换。
 
 ```bash
-OMP_NUM_THREADS=4 python3 -B - "$src/../tools" "$work" "$cli" <<'PY'
-from pathlib import Path
-import runpy
-import sys
-
-tools, work, cli = map(Path, sys.argv[1:])
-sys.path.insert(0, str(tools))
-import isp_common
-isp_common.TMP_ROOT = work
-sys.argv = ["03_accuracy.py", "--binary", str(cli), "--crop", "32", "--atol", "0"]
-runpy.run_path(str(tools / "03_accuracy.py"), run_name="__main__")
-PY
+python3 -B "$src/tests/report.py" x86="$work/fusion-OFF/stats.json" arm64="$work/arm64.json"
 ```
 
-预期 17 项全部通过，并且每项 `max_abs` 和 `changed` 都是 0。可通过 `--crop-origin X Y` 选取其他区域，起点应为偶数坐标。完整性能工具和测量方法见 [tools 导读](../tools/README.md)，包括 [基准测试](../tools/01_benchmark.py)、[峰值内存](../tools/02_peak_memory.py)、[perf 分析](../tools/06_perf_profile.py) 和 [单线程基线](../tools/07_isp_baseline.py)。
+[report.py](tests/report.py) 接受单份 CLI JSON 或脚本生成的 `results.json`。它检查尺寸、预热次数、测量次数和最终 YUV 指纹，再按首行中位耗时除以当前行中位耗时给出倍率。不同设备间的倍率同时包含硬件、系统和编译器差异。评价 NEON 时应在同一台设备上比较 `1` 和 `14`。
 
-## 后续优化方向
+## 本轮验证记录
 
-当前没有手写 NEON、SVE/SVE2 或 AVX 内核。编译器可能自动向量化部分循环，实际指令要看目标平台汇编。项目也没有接入 Halide 编译器或自动调度器。下面是可基于当前版本逐项验证的改造计划。
+x86-64 Linux，Intel Core i7-10875H，GCC 16.0.1，Release，原始 `test.RAW` 和 `config.csv`，1920×1080，预热 1 帧、测量 5 帧。线程池和 Halide 各设 4 线程，关闭的阶段不创建相应线程。下表为一轮实测，四组最终 YUV 指纹均为 `ada7b54ba88beff8`。
 
-| 顺序 | 要做的实验 | 验收依据 |
-| --- | --- | --- |
-| 1 | 固定精度与性能基线，分开记录 NLM 开关、分辨率、线程数和 CPU 型号 | 逐层误差、整帧延迟、峰值内存可复现 |
-| 2 | 先试 CCM 的局部复用，让 GC 和 CSC 读取同一份已按原规则转换的结果 | 比较中间读写和整帧耗时，开启 `IspTrace` 时仍能按顺序取得完整输出 |
-| 3 | 对 Bayer 邻域滤波和 BNF 尝试分块、滑窗、行缓冲与跨阶段存储复用 | 检查边缘、块接缝和尾块，统计重复计算与同时存活的缓冲 |
-| 4 | 对目标 ARM CPU 上的实际热点尝试 NEON，保留标量路径 | 在真机核对汇编、尾部处理、精度和吞吐 |
-| 5 | 比较常驻线程池与当前逐次建线程的实现，调整任务粒度 | 记录不同分辨率下的线程开销、帧延迟和抖动 |
-| 6 | 为相同片段编写 Halide 版本，对照手写 C++ 的整图、分块和滑窗实现 | 结合 `.stmt` 核对分配与生产位置，在相同输入和线程条件下计时 |
-| 7 | 比较手工调度与两代自动调度器 | 分开记录搜索编译成本和稳态执行成本，按硬件与分辨率选择配置 |
+| 开启阶段 | 中位耗时（ms） | P90（ms） | 进程峰值（MiB） |
+| --- | ---: | ---: | ---: |
+| 1 串行基线 | 1447.86 | 1472.22 | 243.02 |
+| 12 颜色融合 | 1422.47 | 1425.83 | 195.56 |
+| 15 线程池 | 499.15 | 501.67 | 243.10 |
+| 12357 颜色融合、DPC 行缓冲、线程池、自动调度 AAF | 470.68 | 478.83 | 195.76 |
 
-建议先从第 2 步的颜色分支入手。它没有邻域依赖，能先验证融合、数据类型和回调语义。再把相同的对照方法扩展到需要相邻行的滤波器。相关原理与示例见 [Halide 论文导读](../../README.md) 和 [双程模糊及调度实验](../test_demo/README.md)。
+单开颜色融合后，峰值减少约 47.46 MiB，和省去的两张三通道图相符。单开线程池后的中位耗时约为串行的 34%。另一次专门替换 AAF 的实验中，`1 / 16 / 17` 分别为 1613.78、1568.04、1625.51 ms。两轮串行基线已有波动，五帧数据不足以判定两种 Halide 调度谁更快。
+
+本轮使用 NumPy 2.2.6、SciPy 1.15.3。四个小图用例已通过本机 Debug 串行、Release 分项与组合、两种自动调度器及 ARM64 Linux QEMU 的验证。Android ARM64 用 NDK r29 完成交叉编译，尚无 ARM Linux 或 Android 的真机性能数据。本机 9 个 Release 版本与串行 Debug（`-O0`）输出的整帧 6,220,800 字节逐字节一致。整帧没有运行 Python 逐层对照。早期[性能记录](../tools/ISP性能分析.md)包含关闭 NLM 的实验，不能和当前基线直接比较。

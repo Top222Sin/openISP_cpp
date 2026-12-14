@@ -17,30 +17,64 @@ double fade(double value, const std::array<double,8>& factors) {
 }
 }
 
+static int dpc_pixel(const Config& c, const int32_t* top, const int32_t* mid,
+                     const int32_t* bottom) {
+    int value=mid[0];
+    const std::array<int,4> a{top[0],mid[-2],top[-2],top[2]};
+    const std::array<int,4> b{bottom[0],mid[2],bottom[2],bottom[-2]};
+    bool bad=true;
+    for (int i=0; i<4; ++i)
+        bad=bad && std::abs(a[i]-value)>c.dpc_threshold && std::abs(b[i]-value)>c.dpc_threshold;
+    if (bad) {
+        if (c.dpc_mean) value=(a[0]+b[0]+a[1]+b[1])/4;
+        else {
+            int best=0;
+            for (int i=1; i<4; ++i)
+                if (std::abs(2*value-a[i]-b[i]) < std::abs(2*value-a[best]-b[best])) best=i;
+            value=(a[best]+b[best]+1)/2;
+        }
+    }
+    return saturate(value,c.dpc_clip);
+}
+
 void dpc(const Config& c, Workspace& ws) {
-    const Padded p(ws[RAW],2);
-    auto& out = ws[DPC];
+    auto& out=ws[DPC];
     out.create(c.w,c.h);
-    isp::run_rows(c.h, [&](int y0, int y1) {
-    for (int y=y0; y<y1; ++y) for (int x=0; x<c.w; ++x) {
-        int value=p.at(y,x);
-        const std::array<int,4> a{p.at(y-2,x),p.at(y,x-2),p.at(y-2,x-2),p.at(y-2,x+2)};
-        const std::array<int,4> b{p.at(y+2,x),p.at(y,x+2),p.at(y+2,x+2),p.at(y+2,x-2)};
-        bool bad=true;
-        for (int i=0; i<4; ++i)
-            bad=bad && std::abs(a[i]-value)>c.dpc_threshold && std::abs(b[i]-value)>c.dpc_threshold;
-        if (bad) {
-            if (c.dpc_mean) value=(a[0]+b[0]+a[1]+b[1])/4;
-            else {
-                int best=0;
-                for (int i=1; i<4; ++i)
-                    if (std::abs(2*value-a[i]-b[i]) < std::abs(2*value-a[best]-b[best])) best=i;
-                value=(a[best]+b[best]+1)/2;
+#ifdef ISP_STAGE3_BAYER_WINDOW
+    constexpr int tw=128, th=32;
+    const auto& raw=ws[RAW];
+    run_rows(ws,(c.h+th-1)/th,[&](int first,int last) {
+        for (int band=first; band<last; ++band) {
+            const int y0=band*th, y1=std::min(c.h,y0+th);
+            for (int x0=0; x0<c.w; x0+=tw) {
+                const int width=std::min(tw,c.w-x0);
+                int32_t rows[5][tw+4];
+                auto load=[&](int y) {
+                    const int sy=reflect(y,c.h);
+                    auto* row=rows[(y+2)%5];
+                    for (int i=0; i<width+4; ++i)
+                        row[i]=raw.at(sy,reflect(x0+i-2,c.w));
+                };
+                // Slots hold raw rows y-2 .. y+2. Only one new row per step.
+                for (int y=y0-2; y<y0+2; ++y) load(y);
+                for (int y=y0; y<y1; ++y) {
+                    load(y+2);
+                    for (int i=0; i<width; ++i)
+                        out.at(y,x0+i)=dpc_pixel(c,rows[y%5]+i+2,
+                            rows[(y+2)%5]+i+2,rows[(y+4)%5]+i+2);
+                }
             }
         }
-        out.at(y,x)=saturate(value,c.dpc_clip);
-    }
     });
+#else
+    const Padded p(ws[RAW],2);
+    run_rows(ws,c.h,[&](int y0,int y1) {
+        for (int y=y0; y<y1; ++y) for (int x=0; x<c.w; ++x) {
+            out.at(y,x)=dpc_pixel(c,&p.values.at(y,x+2),&p.values.at(y+2,x+2),
+                                  &p.values.at(y+4,x+2));
+        }
+    });
+#endif
 }
 
 void blc(const Config& c, Workspace& ws) {
@@ -48,7 +82,7 @@ void blc(const Config& c, Workspace& ws) {
     out.create(c.w,c.h);
     // 行步长为 2：以「行对」为并行单位，切点自然落在偶数行，
     // 不会把一个 2x2 Bayer 单元拆到两个线程。
-    isp::run_rows(c.h/2, [&](int r0, int r1) {
+    isp::run_rows(ws, c.h/2, [&](int r0, int r1) {
     for (int y=r0*2; y<r1*2; y+=2) for (int x=0; x<c.w; x+=2) {
         std::array<int,4> values{};
         for (int k=0; k<4; ++k) {
@@ -64,11 +98,17 @@ void blc(const Config& c, Workspace& ws) {
     });
 }
 
+#if defined(ISP_STAGE6_HALIDE) || defined(ISP_STAGE7_AUTOSCHEDULE)
+void aaf_halide(const Config&, Workspace&);
+#endif
 void aaf(const Config& c, Workspace& ws) {
+#if defined(ISP_STAGE6_HALIDE) || defined(ISP_STAGE7_AUTOSCHEDULE)
+    aaf_halide(c,ws);
+#else
     const Padded p(ws[BLC],2,true);
     auto& out=ws[AAF];
     out.create(c.w,c.h);
-    isp::run_rows(c.h, [&](int y0, int y1) {
+    isp::run_rows(ws, c.h, [&](int y0, int y1) {
     for (int y=y0; y<y1; ++y) for (int x=0; x<c.w; ++x) {
         int sum=7*p.at(y,x);
         for (int dy=-2; dy<=2; dy+=2)
@@ -76,12 +116,13 @@ void aaf(const Config& c, Workspace& ws) {
         out.at(y,x)=sum/16;
     }
     });
+#endif
 }
 
 void awb(const Config& c, Workspace& ws) {
     auto& out=ws[AWB];
     out.create(c.w,c.h);
-    isp::run_rows(c.h, [&](int y0, int y1) {
+    isp::run_rows(ws, c.h, [&](int y0, int y1) {
     for (int y=y0; y<y1; ++y) for (int x=0; x<c.w; ++x) {
         const double gain=c.awb[c.bayer[(y%2)*2+x%2]];
         int scaled=static_cast<int>(ws[AAF].at(y,x)*gain);
@@ -94,7 +135,7 @@ void cnf(const Config& c, Workspace& ws) {
     const Padded p(ws[AWB],4);
     auto& out=ws[CNF];
     out.create(c.w,c.h);
-    isp::run_rows(c.h, [&](int y0, int y1) {
+    isp::run_rows(ws, c.h, [&](int y0, int y1) {
     for (int y=y0; y<y1; ++y) for (int x=0; x<c.w; ++x) {
         const Color color=c.bayer[(y%2)*2+x%2];
         double value=p.at(y,x);
@@ -130,7 +171,7 @@ void cfa(const Config& c, Workspace& ws) {
     const Padded p(ws[CNF],2);
     auto& out=ws[CFA];
     out.create(c.w,c.h,3);
-    isp::run_rows(c.h, [&](int y0, int y1) {
+    isp::run_rows(ws, c.h, [&](int y0, int y1) {
     for (int y=y0; y<y1; ++y) for (int x=0; x<c.w; ++x) {
         const int center=p.at(y,x);
         const int vertical2=p.at(y-2,x)+p.at(y+2,x), horizontal2=p.at(y,x-2)+p.at(y,x+2);

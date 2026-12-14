@@ -23,15 +23,13 @@ double patch_distance(const int32_t* a, const int32_t* b, int stride) {
 }
 
 void nlm(const Config& c, Workspace& ws) {
-#ifdef ISP_ENABLE_NLM
-    // ── 原非局部均值实现（默认停用，见 CMakeLists 的 ISP_ENABLE_NLM）──
     constexpr int radius=4, patch=1, steps=2*(radius-patch);
     const Mat pad=pad_reflect(ws[CSC],radius,radius);
     const int stride=pad.w;
     auto& out=ws[NLM];
     out.create(c.w,c.h);
     const double sigma2=double(c.nlm_h)*c.nlm_h;
-    isp::run_rows(c.h, [&](int y0, int y1) {
+    isp::run_rows(ws, c.h, [&](int y0, int y1) {
     for (int y=y0; y<y1; ++y) for (int x=0; x<c.w; ++x) {
         const int center_y=y+radius, center_x=x+radius;
         const auto* center=&pad.at(center_y-patch,center_x-patch);
@@ -51,26 +49,13 @@ void nlm(const Config& c, Workspace& ws) {
         out.at(y,x)=saturate(static_cast<int>(weighted/sum),c.nlm_clip);
     }
     });
-#else
-    // ── 直通：NLM 停用，CSC 的 Y 通道原样传给 BNF ──
-    // 与 Python 侧 `yuvimg_nlm = yuvimg_csc[:,:,0]` 语义一致。
-    // 降噪完全由下游 BNF（双边滤波）承担。
-    auto& out=ws[NLM];
-    out.create(c.w,c.h);
-    const Mat& src=ws[CSC];
-    isp::run_rows(c.h, [&](int y0, int y1) {
-    for (int y=y0; y<y1; ++y) for (int x=0; x<c.w; ++x) {
-        out.at(y,x)=src.at(y,x,0);
-    }
-    });
-#endif
 }
 
 void bnf(const Config& c, Workspace& ws) {
     const Mat pad=pad_reflect(ws[NLM],2,2);
     auto& out=ws[BNF];
     out.create(c.w,c.h);
-    isp::run_rows(c.h, [&](int y0, int y1) {
+    isp::run_rows(ws, c.h, [&](int y0, int y1) {
     for (int y=y0; y<y1; ++y) for (int x=0; x<c.w; ++x) {
         const int center=pad.at(y+2,x+2);
         double sum=0, weighted=0;
@@ -96,7 +81,7 @@ void ee(const Config& c, Workspace& ws) {
     out.create(c.w,c.h);
     edges.create(c.w,c.h);
     // 同时写 out 与 edges，二者都按 (y,x) 索引，按行切分互不交叉。
-    isp::run_rows(c.h, [&](int y0, int y1) {
+    isp::run_rows(ws, c.h, [&](int y0, int y1) {
     for (int y=y0; y<y1; ++y) for (int x=0; x<c.w; ++x) {
         double sum=0;
         for (int dy=0; dy<3; ++dy) for (int dx=0; dx<5; ++dx)
@@ -120,7 +105,7 @@ void ee(const Config& c, Workspace& ws) {
 void fcs(const Config& c, Workspace& ws) {
     auto& out=ws[FCS];
     out.create(c.w,c.h,2);
-    isp::run_rows(c.h, [&](int y0, int y1) {
+    isp::run_rows(ws, c.h, [&](int y0, int y1) {
     for (int y=y0; y<y1; ++y) for (int x=0; x<c.w; ++x) {
         const int edge=ws[EDGE].at(y,x), magnitude=wrap_s16(std::abs(edge));
         for (int channel=0; channel<2; ++channel) {
@@ -143,8 +128,20 @@ void hsc(const Config& c, Workspace& ws) {
     auto& out=ws[HSC];
     const auto& in=ws[FCS];
     out.create(c.w,c.h,2);
-    // Upstream computes hue rotation, then overwrites both channels with saturation of FCS.
-    isp::run_elements(in.data.size(), 1, [&](std::size_t i0, std::size_t i1) {
+    // model/hsc.py writes both rotated channels before replacing them
+    // with saturation of the original FCS samples.
+    std::array<int,360> sine{}, cosine{};
+    for (int degree=0; degree<360; ++degree) {
+        const double angle=degree*std::acos(-1.0)/180;
+        sine[degree]=static_cast<int>(std::nearbyint(std::sin(angle)*256));
+        cosine[degree]=static_cast<int>(std::nearbyint(std::cos(angle)*256));
+    }
+    for (std::size_t i=0; i<in.data.size(); i+=2) {
+        const int u=in.data[i]-128, v=in.data[i+1]-128;
+        out.data[i]=wrap_s16(u*cosine[c.hue]+v*sine[c.hue]+128);
+        out.data[i+1]=wrap_s16(v*cosine[c.hue]-u*sine[c.hue]+128);
+    }
+    isp::run_elements(ws, in.data.size(), 1, [&](std::size_t i0, std::size_t i1) {
     for (std::size_t i=i0; i<i1; ++i) {
         const int scaled=wrap_s16(c.saturation*(in.data[i]-128));
         out.data[i]=saturate(static_cast<int>(128+scaled/256.0),c.hsc_clip);
@@ -154,7 +151,7 @@ void hsc(const Config& c, Workspace& ws) {
 void bcc(const Config& c, Workspace& ws) {
     const Mat& src=ws[EE];
     ws.luma.resize(src.data.size());
-    isp::run_elements(src.data.size(), 1, [&](std::size_t i0, std::size_t i1) {
+    isp::run_elements(ws, src.data.size(), 1, [&](std::size_t i0, std::size_t i1) {
     for (std::size_t i=i0; i<i1; ++i) {
         const int v=src.data[i];
         const double result=wrap_s16(v+c.brightness)+(v-127)*c.contrast;

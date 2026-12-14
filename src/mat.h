@@ -27,11 +27,9 @@ inline int reflect(int p, int size, bool repeat_edge = false) {
 inline Mat pad_reflect(const Mat& src, int py, int px, bool repeat_edge = false) {
     Mat pad;
     pad.create(src.w+2*px,src.h+2*py);
-    std::vector<int> cols(pad.w);
-    for (int x=0; x<pad.w; ++x) cols[x]=reflect(x-px,src.w,repeat_edge);
     for (int y=0; y<pad.h; ++y) {
         const int row=reflect(y-py,src.h,repeat_edge);
-        for (int x=0; x<pad.w; ++x) pad.at(y,x)=src.at(row,cols[x]);
+        for (int x=0; x<pad.w; ++x) pad.at(y,x)=src.at(row,reflect(x-px,src.w,repeat_edge));
     }
     return pad;
 }

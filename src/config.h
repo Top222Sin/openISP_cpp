@@ -24,7 +24,6 @@ struct Config {
     int fcs_gain = 32, fcs_intercept = 2, fcs_slope = 3;
     int hue = 128, saturation = 256, hsc_clip = 255, brightness = 10, bcc_clip = 255;
     double contrast = 10.0/32;
-    std::array<int,256> gamma{};
 };
 Config load_config(const char* path, int w, int h);
 }

@@ -11,6 +11,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef ISP_STAGE1_BASELINE
+#include <sys/resource.h>
+#endif
 
 namespace {
 int integer(const std::string& text, int minimum, int maximum) {
@@ -110,7 +113,18 @@ int main(int argc,char** argv) {
         std::sort(sorted.begin(),sorted.end());
         const double median=(sorted[(iterations-1)/2]+sorted[iterations/2])/2;
         const double p90=sorted[(9*iterations-1)/10];
+#ifdef ISP_STAGE1_BASELINE
+        // One fresh process per measurement. RSS includes the entire process.
+        struct rusage usage{};
+        if (getrusage(RUSAGE_SELF,&usage)!=0) throw std::runtime_error("getrusage failed");
+        uint64_t fingerprint=14695981039346656037ULL;
+        for (const auto value:yuv) fingerprint=(fingerprint^value)*1099511628211ULL;
+#endif
         std::cout<<std::setprecision(10)<<"{\"width\":"<<w<<",\"height\":"<<h
+#ifdef ISP_STAGE1_BASELINE
+                 <<",\"peak_rss_kib\":"<<usage.ru_maxrss
+                 <<",\"yuv_fnv1a64\":\""<<std::hex<<fingerprint<<std::dec<<"\""
+#endif
                  <<",\"warmup\":"<<warmup<<",\"iterations\":"<<iterations
                  <<",\"min_ms\":"<<sorted.front()<<",\"median_ms\":"<<median
                  <<",\"p90_ms\":"<<p90<<",\"max_ms\":"<<sorted.back()

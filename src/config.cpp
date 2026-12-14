@@ -125,8 +125,6 @@ Config load_config(const char* path, int w, int h) {
         c.range_threshold[1] <= 0 || c.range_threshold[2] <= 0)
         throw std::runtime_error("BNF center must have positive weight");
     c.contrast /= 32;
-    for (int i = 0; i < 256; ++i)
-        c.gamma[i] = static_cast<int>(std::lround(std::pow(i/1024.0,0.5)*1024))/4;
     return c;
 }
 }

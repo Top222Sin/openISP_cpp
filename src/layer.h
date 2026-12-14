@@ -5,7 +5,11 @@
 
 namespace isp {
 enum Blob { RAW, DPC, BLC, AAF, AWB, CNF, CFA, CCM, GC, CSC, NLM, BNF, EE, EDGE, FCS, HSC, BCC, COUNT };
+class ThreadPool;
 struct Workspace {
+#ifdef ISP_STAGE5_THREAD_POOL
+    ThreadPool* pool=nullptr;
+#endif
     std::array<Mat, COUNT> tensors;
     std::vector<double> luma;
     Mat& operator[](Blob b) { return tensors[b]; }
@@ -21,6 +25,9 @@ void aaf(const Config&, Workspace&);
 void awb(const Config&, Workspace&);
 void cnf(const Config&, Workspace&);
 void cfa(const Config&, Workspace&);
+#ifdef ISP_STAGE2_COLOR_FUSION
+void fused_color(const Config&, Workspace&, bool trace);
+#endif
 void ccm(const Config&, Workspace&);
 void gc(const Config&, Workspace&);
 void csc(const Config&, Workspace&);

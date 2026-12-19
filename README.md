@@ -1,6 +1,6 @@
 # openISP C++ 串行参考与七阶段优化实验
 
-这里是本地维护的 C++17 软件 ISP，基于 [openISP 上游提交 231add9](https://github.com/cruxopen-labs/openISP/tree/231add9a9896d22885a8ad51f986f9a791a36a36) 的 `isp_pipeline.py` 和 `model/`。本目录由独立 Git 仓库管理，和相邻的 [Python 参考实现](../openISP/README.md) 配套使用。[上游许可证](LICENSE.openISP)
+这里是本地维护的 C++17 软件 ISP，基于 [openISP 上游提交 231add9](https://github.com/cruxopen-labs/openISP/tree/231add9a9896d22885a8ad51f986f9a791a36a36) 的 `isp_pipeline.py` 和 `model/`。本目录由独立 Git 仓库管理，和子目录中的 [Python 参考实现](openISP/README.md) 配套使用。[上游许可证](LICENSE.openISP)
 
 `dev_halide` 的默认构建逐层执行 Python 软件流水线。**七个开关默认全部关闭，NLM 始终执行。** 每帧重新创建工作区，每层生成整图，Gamma 表在执行 GC 时生成。不启用跨层融合、行缓冲、显式 SIMD、工作线程或 Halide。产物为 `libopenisp.a` 和 `isp_cli`，覆盖上游软件模型，范围不含 `hwmodel/`、固件、RTL 和 FPGA 工程。
 
@@ -69,9 +69,9 @@ IspStatus run_frame(const char* config, int w, int h, const uint16_t* raw,
 
 移植时保留了参考实现中的若干特殊处理。BNF 的距离权重只从 CSV 读取前 3 行，FCS 的两个阈值都取自 `fcs_edge_min`。原 CSV 中的 `r_gain`、`gr_gain`、`gb_gain` 与脚本识别的 `awb_*` 键名不同，因而沿用默认增益。窄整数转换、截断和回绕也会影响最终像素，不能随意更换顺序。
 
-[Python 入口](../openISP/isp_pipeline.py) 用 `NLM(yuvimg_csc[:,:,0], 1, 4, nlm_h, nlm_clip)` 处理亮度。对照 [nlm.py](../openISP/model/nlm.py) 和 [yuv.cpp](src/layer/yuv.cpp) 时，先取反射扩展后的 3×3 中心块，再按原脚本的两层 `range(6)` 遍历候选块。距离是九个平方差分别乘 1/9 后的和，权重为 `exp(-距离 / h²)`。两端都保留 Python 对扩展坐标的排除条件，最后用最大权重追加一次中心值，再归一化、截断、裁剪，交给 BNF。直接改成对称的 7×7 搜索会改变结果。
+[Python 入口](openISP/isp_pipeline.py) 用 `NLM(yuvimg_csc[:,:,0], 1, 4, nlm_h, nlm_clip)` 处理亮度。对照 [nlm.py](openISP/model/nlm.py) 和 [yuv.cpp](src/layer/yuv.cpp) 时，先取反射扩展后的 3×3 中心块，再按原脚本的两层 `range(6)` 遍历候选块。距离是九个平方差分别乘 1/9 后的和，权重为 `exp(-距离 / h²)`。两端都保留 Python 对扩展坐标的排除条件，最后用最大权重追加一次中心值，再归一化、截断、裁剪，交给 BNF。直接改成对称的 7×7 搜索会改变结果。
 
-HSC 也保留了 Python 先算色相旋转、再用原输入的饱和度结果覆盖两通道的行为。Python 参考另修复了 [CNF](../openISP/model/cnf.py) 中 GRBG 对二维数组使用三维下标的问题。逐层比较以各阶段的数值为准，C++ 的整型工作缓冲统一为 `int32_t`，最终 YUV 逐字节比较。
+HSC 也保留了 Python 先算色相旋转、再用原输入的饱和度结果覆盖两通道的行为。Python 参考另修复了 [CNF](openISP/model/cnf.py) 中 GRBG 对二维数组使用三维下标的问题。逐层比较以各阶段的数值为准，C++ 的整型工作缓冲统一为 `int32_t`，最终 YUV 逐字节比较。
 
 ## 七个独立的编译开关
 
@@ -95,9 +95,9 @@ HSC 也保留了 Python 先算色相旋转、再用原输入的饱和度结果�
 
 ```bash
 src="$PWD/04doc/00blog/00basic/00halide/_src/openISP_cpp"
-ref="$src/../openISP"
-mkdir -p "$PWD/01_tmp"
-work=$(mktemp -d "$PWD/01_tmp/openisp-cpp-XXXXXX")
+ref="$src/openISP"
+mkdir -p "$PWD/11Tmp"
+work=$(mktemp -d "$PWD/11Tmp/openisp-cpp-XXXXXX")
 export TMPDIR="$work"
 args=(--config "$ref/config/config.csv" --raw "$ref/raw/test.RAW"
       --width 1920 --height 1080)
@@ -130,7 +130,7 @@ python3 -B "$src/tests/report.py" OFF="$work/fusion-OFF/stats.json" ON="$work/fu
 
 ## 自动逐层回归
 
-[compare.py](tests/compare.py) 直接调用相邻仓库的 `isp_pipeline.py`，依赖 Python 3、NumPy、SciPy、Matplotlib 和参考仓库里的 RAW、CSV。脚本用临时输入与配置运行 Python，不会覆盖原图。每次运行都会在工作区 `01_tmp/` 下创建独立目录，首行打印位置，包含编译日志、分层结果和可选的 `results.json`。
+[compare.py](tests/compare.py) 直接调用 `openISP/` 下的 `isp_pipeline.py`，依赖 Python 3、NumPy、SciPy、Matplotlib 和参考仓库里的 RAW、CSV。脚本用临时输入与配置运行 Python，不会覆盖原图。每次运行都会在工作区 `11Tmp/` 下创建独立目录，首行打印位置，包含编译日志、分层结果和可选的 `results.json`。
 
 ```bash
 # 0 表示全部关闭。其他数字直接列出要开启的阶段，例如 13 只开 1 和 3。

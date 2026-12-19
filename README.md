@@ -1,8 +1,8 @@
 # openISP C++ 串行参考与七阶段优化实验
 
-这里是本地维护的 C++17 软件 ISP，基于 [openISP 上游提交 231add9](https://github.com/cruxopen-labs/openISP/tree/231add9a9896d22885a8ad51f986f9a791a36a36) 的 `isp_pipeline.py` 和 `model/`。本目录由独立 Git 仓库管理，和子目录中的 [Python 参考实现](openISP/README.md) 配套使用。[上游许可证](LICENSE.openISP)
+本项目是一个基于 C++17 实现的软件 ISP 与优化学习工程，移植自 [openISP 上游提交 231add9](https://github.com/cruxopen-labs/openISP/tree/231add9a9896d22885a8ad51f986f9a791a36a36) 的 `isp_pipeline.py` 和 `model/`，并与子目录中的 [Python 参考实现](openISP/README.md) 配套使用。[上游许可证](LICENSE.openISP)
 
-`dev_halide` 的默认构建逐层执行 Python 软件流水线。**七个开关默认全部关闭，NLM 始终执行。** 每帧重新创建工作区，每层生成整图，Gamma 表在执行 GC 时生成。不启用跨层融合、行缓冲、显式 SIMD、工作线程或 Halide。产物为 `libopenisp.a` 和 `isp_cli`，覆盖上游软件模型，范围不含 `hwmodel/`、固件、RTL 和 FPGA 工程。
+默认构建逐层执行与 Python 参考等价的软件流水线。**七个开关默认全部关闭，NLM 始终执行。** 每帧重新创建工作区，每层生成整图，Gamma 表在执行 GC 时生成。不启用跨层融合、行缓冲、显式 SIMD、工作线程或 Halide。产物为 `libopenisp.a` 和 `isp_cli`，覆盖上游软件模型，范围不含 `hwmodel/`、固件、RTL 和 FPGA 工程。
 
 要跟代码调试，先编译下文的 `Debug -O0` 版本。要比较速度，先跑 `python3 -B tests/compare.py 1 12 --iterations 5`，两组都用 Release，只改变颜色融合开关。
 
@@ -91,18 +91,17 @@ HSC 也保留了 Python 先算色相旋转、再用原输入的饱和度结果�
 
 ## 编译与单帧核对
 
-以下命令从含 `04doc/` 的工作区根目录开始，在同一 Bash 会话执行。需要 CMake 3.16+、支持 C++17 的编译器。请用独立构建目录，避免旧缓存中的 `ISP_ENABLE_NLM=OFF` 或 `ISP_MULTITHREAD=ON` 与新参考冲突。
+以下命令从本仓库根目录开始，在同一 Bash 会话执行。需要 CMake 3.16+、支持 C++17 的编译器。请用独立构建目录，避免旧缓存中的选项与当前参考配置冲突。
 
 ```bash
-src="$PWD/04doc/00blog/00basic/00halide/_src/openISP_cpp"
-ref="$src/openISP"
-mkdir -p "$PWD/11Tmp"
-work=$(mktemp -d "$PWD/11Tmp/openisp-cpp-XXXXXX")
+ref="$PWD/openISP"
+mkdir -p "$PWD/tmp"
+work=$(mktemp -d "$PWD/tmp/openisp-cpp-XXXXXX")
 export TMPDIR="$work"
 args=(--config "$ref/config/config.csv" --raw "$ref/raw/test.RAW"
       --width 1920 --height 1080)
 
-cmake -S "$src" -B "$work/ref" -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG="-O0 -g"
+cmake -S . -B "$work/ref" -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS_DEBUG="-O0 -g"
 cmake --build "$work/ref" --parallel 4
 "$work/ref/isp_cli" process "${args[@]}" --output "$work/ref.yuv"
 wc -c "$work/ref.yuv"
@@ -116,33 +115,33 @@ wc -c "$work/ref.yuv"
 export OMP_NUM_THREADS=4 HL_NUM_THREADS=4 ISP_TASKS_PER_THREAD=4
 for fusion in OFF ON; do
   build="$work/fusion-$fusion"
-  cmake -S "$src" -B "$build" -DCMAKE_BUILD_TYPE=Release \
+  cmake -S . -B "$build" -DCMAKE_BUILD_TYPE=Release \
     -DISP_STAGE1_BASELINE=ON -DISP_STAGE2_COLOR_FUSION="$fusion"
   cmake --build "$build" --parallel 4
   "$build/isp_cli" process "${args[@]}" --output "$build/frame.yuv"
   cmp "$work/ref.yuv" "$build/frame.yuv"
   "$build/isp_cli" benchmark "${args[@]}" --warmup 1 --iterations 5 > "$build/stats.json"
 done
-python3 -B "$src/tests/report.py" OFF="$work/fusion-OFF/stats.json" ON="$work/fusion-ON/stats.json"
+python3 -B tests/report.py OFF="$work/fusion-OFF/stats.json" ON="$work/fusion-ON/stats.json"
 ```
 
 `benchmark` 在计时前读 RAW、初始化句柄并预热，只计 `isp_process`，包含帧内工作区分配和释放。第一阶段在计时结束后对最后一帧计算 `yuv_fnv1a64`，通过 `getrusage` 读取 `peak_rss_kib`。峰值覆盖整个进程，包括预热、输入和输出，不能直接当成某层的内存占用。每组单独启动进程，避免继承前一组的峰值。
 
 ## 自动逐层回归
 
-[compare.py](tests/compare.py) 直接调用 `openISP/` 下的 `isp_pipeline.py`，依赖 Python 3、NumPy、SciPy、Matplotlib 和参考仓库里的 RAW、CSV。脚本用临时输入与配置运行 Python，不会覆盖原图。每次运行都会在工作区 `11Tmp/` 下创建独立目录，首行打印位置，包含编译日志、分层结果和可选的 `results.json`。
+[compare.py](tests/compare.py) 直接调用 `openISP/` 下的 `isp_pipeline.py`，依赖 Python 3、NumPy、SciPy、Matplotlib 和参考目录里的 RAW、CSV。脚本用临时输入与配置运行 Python，不会覆盖原图。每次运行都会在仓库 `tmp/` 下创建独立目录（可通过环境变量 `OPENISP_TMPDIR` 覆盖），首行打印输出路径，包含编译日志、分层结果和可选的 `results.json`。
 
 ```bash
 # 0 表示全部关闭。其他数字直接列出要开启的阶段，例如 13 只开 1 和 3。
-python3 -B "$src/tests/compare.py" 0 1 12 13 15
-python3 -B "$src/tests/compare.py" 1 12 13 15 --iterations 5
+python3 -B tests/compare.py 0 1 12 13 15
+python3 -B tests/compare.py 1 12 13 15 --iterations 5
 
 # 手写 C++、手写 Halide、自动调度，分别比较
-python3 -B "$src/tests/compare.py" 1 16 17 --iterations 5
-python3 -B "$src/tests/compare.py" 17 --scheduler Mullapudi2016 --iterations 5
+python3 -B tests/compare.py 1 16 17 --iterations 5
+python3 -B tests/compare.py 17 --scheduler Mullapudi2016 --iterations 5
 
 # 组合实验，在相同线程数下只替换 AAF
-python3 -B "$src/tests/compare.py" 1235 12356 12357 --iterations 5
+python3 -B tests/compare.py 1235 12356 12357 --iterations 5
 ```
 
 默认只跑精度，`--iterations 5` 追加一次预热和五次 1080p 计时。脚本为每组使用独立的 Release 构建。全关的 `0` 用于验证串行算法，需要禁止编译器优化时用前面的 `Debug -O0`。要比较指纹和峰值内存，每组都带上 `1`。
@@ -159,7 +158,7 @@ python3 -B "$src/tests/compare.py" 1235 12356 12357 --iterations 5
 ### 线程数、任务粒度和 Halide 调度
 
 - 阶段 5 从 `OMP_NUM_THREADS` 读取包含调用线程的总数。未设置时使用硬件并发度，脚本默认设为 4。`ISP_TASKS_PER_THREAD` 默认 4，最大 64。以 1080 行和 4 线程为例，目标为 16 份，每次领取 68 行，最后一次取余下的行。线程池在 `isp_init` 创建，随句柄释放。
-- 阶段 6、7 需要构建机上的 Halide。默认查找相邻的 `../halide/build-local`，也可以给脚本设置环境变量 `HALIDE_BUILD_DIR`，直接调用 CMake 时传 `-DHALIDE_BUILD_DIR="$HALIDE_BUILD_DIR"`。该目录需有 `include/Halide.h` 和 `src/libHalide.so`。阶段 7 还需对应调度插件，CMake 选项为 `-DISP_AUTOSCHEDULER=Adams2019` 或 `Mullapudi2016`。
+- 阶段 6、7 需要构建机上的 Halide。运行脚本前设置环境变量 `HALIDE_BUILD_DIR`，或直接调用 CMake 时传 `-DHALIDE_BUILD_DIR=/path/to/halide/build`。该目录需包含 `include/Halide.h` 和 `src/libHalide.so`。阶段 7 还需对应调度插件，CMake 选项为 `-DISP_AUTOSCHEDULER=Adams2019` 或 `Mullapudi2016`。
 - [生成器](tools/generate_aaf.cpp) 在构建机上运行。AAF 的 5×5 核中心权重为 8，周围八个同色点权重为 1，和除以 16。边界按 SciPy 的 `reflect` 重复端点。手写调度按 128×32 分块，内层横向向量宽度为 8，外层纵向并行。自动调度以 1920×1080 和并行度 4 为估计值。[运行接口](src/layer/halide_aaf.cpp) 会查询自动调度的输出范围，小图需要扩展时仅扩展临时输出，保留真实输入边界。
 - [构建规则](cmake/halide_aaf.cmake) 生成目标平台的 AOT 对象并链接到静态库。可在构建目录的 `aaf-*/isp_aaf.schedule.txt` 查看调度，在 `isp_aaf.stmt` 查看实际循环、边界及并行划分。Halide 使用自己的 `HL_NUM_THREADS`，即使关闭阶段 5，Halide 的 AAF 也可能并行。比较单线程时把两种线程数都设为 1。
 
@@ -168,25 +167,25 @@ python3 -B "$src/tests/compare.py" 1235 12356 12357 --iterations 5
 Linux 交叉验证需要 `aarch64-linux-gnu-g++`、`qemu-aarch64` 和 `/usr/aarch64-linux-gnu` 的运行库。下列命令只测正确性，QEMU 模拟耗时不能代表 ARM CPU 性能。
 
 ```bash
-python3 -B "$src/tests/compare.py" --target arm64 0 14 123456 123457
+python3 -B tests/compare.py --target arm64 0 14 123456 123457
 ```
 
-ARM64 Linux 真机可在同一工作区布局中直接用默认的 `native` 模式运行 `1 14 15 16 17 --iterations 5`。也可在构建机上给 CMake 传 `-DCMAKE_TOOLCHAIN_FILE="$src/cmake/aarch64-linux-gnu.cmake"`，得到 ARM64 Linux 的 `isp_cli`。
+ARM64 Linux 真机可在仓库根目录直接用默认的 `native` 模式运行 `python3 -B tests/compare.py 1 14 15 16 17 --iterations 5`。也可在构建机上给 CMake 传 `-DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake`，得到 ARM64 Linux 的 `isp_cli`。
 
 Android ARM64 使用 NDK 交叉编译。将 `ANDROID_NDK_HOME` 指向 NDK 根目录，以下示例只开启统计与 NEON，比较时另建目录关掉 NEON。
 
 ```bash
-cmake -S "$src" -B "$work/android" -DCMAKE_BUILD_TYPE=Release \
+cmake -S . -B "$work/android" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-23 -DANDROID_STL=c++_static \
   -DISP_STAGE1_BASELINE=ON -DISP_STAGE4_NEON=ON
 cmake --build "$work/android" --parallel 4
 ```
 
-在目标设备上使用相同的 RAW 和 CSV，执行 `isp_cli benchmark --config config.csv --raw test.RAW --width 1920 --height 1080 --warmup 1 --iterations 5`，保存标准输出。将设备 JSON 和本机结果放在同一工作目录后执行下面的命令，文件名可替换。
+在目标设备上使用相同的 RAW 和 CSV，执行 `isp_cli benchmark --config config.csv --raw test.RAW --width 1920 --height 1080 --warmup 1 --iterations 5`，保存标准输出。将设备 JSON 和本机结果放在同一目录后执行下面的命令，文件名可替换。
 
 ```bash
-python3 -B "$src/tests/report.py" x86="$work/fusion-OFF/stats.json" arm64="$work/arm64.json"
+python3 -B tests/report.py x86="$work/fusion-OFF/stats.json" arm64="$work/arm64.json"
 ```
 
 [report.py](tests/report.py) 接受单份 CLI JSON 或脚本生成的 `results.json`。它检查尺寸、预热次数、测量次数和最终 YUV 指纹，再按首行中位耗时除以当前行中位耗时给出倍率。不同设备间的倍率同时包含硬件、系统和编译器差异。评价 NEON 时应在同一台设备上比较 `1` 和 `14`。
@@ -204,4 +203,4 @@ x86-64 Linux，Intel Core i7-10875H，GCC 16.0.1，Release，原始 `test.RAW` �
 
 单开颜色融合后，峰值减少约 47.46 MiB，和省去的两张三通道图相符。单开线程池后的中位耗时约为串行的 34%。另一次专门替换 AAF 的实验中，`1 / 16 / 17` 分别为 1613.78、1568.04、1625.51 ms。两轮串行基线已有波动，五帧数据不足以判定两种 Halide 调度谁更快。
 
-本轮使用 NumPy 2.2.6、SciPy 1.15.3。四个小图用例已通过本机 Debug 串行、Release 分项与组合、两种自动调度器及 ARM64 Linux QEMU 的验证。Android ARM64 用 NDK r29 完成交叉编译，尚无 ARM Linux 或 Android 的真机性能数据。本机 9 个 Release 版本与串行 Debug（`-O0`）输出的整帧 6,220,800 字节逐字节一致。整帧没有运行 Python 逐层对照。早期[性能记录](../tools/ISP性能分析.md)包含关闭 NLM 的实验，不能和当前基线直接比较。
+本轮使用 NumPy 2.2.6、SciPy 1.15.3。四个小图用例已通过 Debug 串行、Release 分项与组合、两种自动调度器及 ARM64 Linux QEMU 的验证。Android ARM64 用 NDK r29 完成交叉编译，尚无 ARM Linux 或 Android 的真机性能数据。9 个 Release 版本与串行 Debug（`-O0`）输出的整帧 6,220,800 字节逐字节一致。整帧未运行 Python 逐层对照。

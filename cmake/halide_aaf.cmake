@@ -1,5 +1,8 @@
 # The generator runs on the build machine, even for ARM and Android builds.
-set(HALIDE_BUILD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../halide/build-local" CACHE PATH "Host Halide build")
+set(HALIDE_BUILD_DIR "" CACHE PATH "Path to host Halide build directory containing include/Halide.h and src/libHalide.so")
+if(NOT HALIDE_BUILD_DIR AND DEFINED ENV{HALIDE_BUILD_DIR})
+    set(HALIDE_BUILD_DIR "$ENV{HALIDE_BUILD_DIR}")
+endif()
 set(ISP_HOST_CXX "c++" CACHE STRING "Native compiler for the Halide generator")
 set(ISP_AUTOSCHEDULER "Adams2019" CACHE STRING "Adams2019 or Mullapudi2016")
 set_property(CACHE ISP_AUTOSCHEDULER PROPERTY STRINGS Adams2019 Mullapudi2016)

@@ -107,8 +107,8 @@ def main():
         if profile != "0" and (not profile or not set(profile) <= STAGES.keys()
                                or len(profile) != len(set(profile))):
             parser.error("Use 0 or distinct digits 1..7")
-    root = SRC.parents[5] / "11Tmp"
-    root.mkdir(exist_ok=True)
+    root = Path(os.environ.get("OPENISP_TMPDIR") or (SRC / "tmp"))
+    root.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="isp-compare-", dir=root))
     print(f"Outputs: {work}", flush=True)
     os.environ.update(TMPDIR=str(work), MPLCONFIGDIR=str(work / "mpl"),

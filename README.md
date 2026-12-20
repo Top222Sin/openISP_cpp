@@ -6,6 +6,19 @@
 
 要跟代码调试，先编译下文的 `Debug -O0` 版本。要比较速度，先跑 `python3 -B tests/compare.py 1 12 --iterations 5`，两组都用 Release，只改变颜色融合开关。
 
+## 目录结构
+
+| 目录 | 作用 |
+| --- | --- |
+| [include/](include/) | 对外 C ABI 头文件（`openisp.h`），定义句柄、状态码与逐层观察回调 `IspTrace` |
+| [src/](src/) | 核心 C++17 ISP 静态库源码（配置解析、流水线调度、线程池以及 `bayer` / `color` / `yuv` / `halide_aaf` 四组算子） |
+| [sample/](sample/) | 面向初学者的最小可运行示例（[sample/README.md](sample/README.md)），自带 1920×1080 原始 RAW 与配置，调用 `src/` 库输出 YUV444 和可预览 RGB（PPM） |
+| [test_demo/](test_demo/) | Halide 统一教学实验（[test_demo/README.md](test_demo/README.md)），用双程模糊串联手写调度、循环降低、两代自动调度与反向自动微分六个实验 |
+| [openISP/](openISP/) | 上游 Python 参考实现及测试数据集，供 C++ 各阶段做 0 误差逐层对齐 |
+| [tools/](tools/) | 命令行工具与代码生成器：`isp_cli.cpp`（单帧处理/压测）与 `generate_aaf.cpp`（Halide AOT 生成器） |
+| [tests/](tests/) | 自动化回归与报告脚本：`compare.py`（逐层 0 误差比对与多配置计时）、`report.py`（汇总对比表） |
+| [cmake/](cmake/) | 构建辅助脚本：ARM64 Linux 交叉编译工具链与 Halide AOT 集成规则 |
+
 ## 流水线和接口
 
 ### 输入、输出与数据依赖

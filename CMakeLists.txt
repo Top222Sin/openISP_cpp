@@ -8,11 +8,20 @@ target_compile_options(openisp PRIVATE -Wall -Wextra -Wpedantic -ffp-contract=of
 add_executable(isp_cli tools/isp_cli.cpp)
 target_link_libraries(isp_cli PRIVATE openisp)
 target_compile_options(isp_cli PRIVATE -Wall -Wextra -Wpedantic)
+option(ISP_BUILD_SAMPLE "Build sample/isp_demo executable" ON)
+if(ISP_BUILD_SAMPLE)
+    add_executable(isp_demo sample/isp_demo.cpp)
+    target_link_libraries(isp_demo PRIVATE openisp)
+    target_compile_options(isp_demo PRIVATE -Wall -Wextra -Wpedantic)
+endif()
 # Keep frame pointers for Android simpleperf call chains.
 option(ISP_FRAME_POINTERS "Keep frame pointers for profiling" ON)
 if(ISP_FRAME_POINTERS)
     target_compile_options(openisp PRIVATE -fno-omit-frame-pointer)
     target_compile_options(isp_cli PRIVATE -fno-omit-frame-pointer)
+    if(ISP_BUILD_SAMPLE)
+        target_compile_options(isp_demo PRIVATE -fno-omit-frame-pointer)
+    endif()
 endif()
 
 # A fresh build runs the serial Python-equivalent pipeline, including NLM.

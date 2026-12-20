@@ -21,8 +21,10 @@ Testing/
 
 # 运行产物
 *.yuv
+*.ppm
 *.raw
 !openISP/raw/*.RAW
+!sample/data/*.RAW
 
 # 编辑器与系统
 .vscode/
